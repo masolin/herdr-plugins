@@ -24,6 +24,17 @@ const openUrl = (url) => url && exec("open", [url]);
 const CLOSED = { you: "done", sweep: "you replied", skipped: "skipped" };
 const slackAction = (op, ids) => setShared("cc.slack.action", { op, ids, at: Date.now() });
 
+// GitHub review updates you've seen: key → when. An item comes back only when something newer happens.
+// A notification's thread is also marked read on GitHub. Entries older than 30 days are dropped.
+const ghSeen = () => shared("cc.github.seen") ?? {};
+function markSeen(key, thread) {
+  const now = Date.now(), keep = Object.entries(ghSeen()).filter(([, at]) => now - at < 30 * 86_400_000);
+  setShared("cc.github.seen", Object.fromEntries([...keep, [key, now]]));
+  if (thread) exec("gh", ["api", "-X", "PATCH", `notifications/threads/${thread}`]).catch(() => {});
+}
+const names = (list) => [...new Set(list.map((x) => x.by))].join(", ");
+const CHECKS = { pass: "Checks passed, ready to merge", none: "No checks, ready to merge", pending: "Checks running", fail: "Checks failed" };
+
 export default class Inbox extends View {
   init(_props, cx) {
     this.claude = ["claude"];
@@ -90,6 +101,56 @@ export default class Inbox extends View {
       out.push({ key: `rv-${r.url}`, group: "github", section: 1, kind: "PR", tone: "accent", open: () => openUrl(r.url),
         title: `Review requested: #${r.number}`, body: `${r.repo} · ${r.title}${r.author ? ` · ${r.author}` : ""}`, actions: [] });
     }
+    out.push(...this.reviewUpdateItems(gh));
+    return out;
+  }
+
+  // Reviews and comments from people (never bots), from cc-status's gh.updates.
+  reviewUpdateItems(gh) {
+    const u = gh.updates;
+    if (!u) return [];
+    const seen = ghSeen(), out = [];
+    const item = (key, rest, thread) => ({ key, group: "github", ...rest, open: () => openUrl(rest.url),
+      actions: [{ label: "Seen", run: () => markSeen(key, thread) }] });
+    const shownCi = new Set((gh.prs ?? []).map((p) => p.url));
+    for (const p of u.mine ?? []) {
+      const where = `${p.repo} · ${p.title}`;
+      const changes = p.verdicts.filter((v) => v.state === "CHANGES_REQUESTED");
+      const approved = p.verdicts.filter((v) => v.state === "APPROVED");
+      const last = (l) => l.reduce((a, b) => (b.at > a.at ? b : a));
+      // Changes requested outranks approvals: while anyone still asks for changes, the PR isn't ready.
+      if (changes.length && last(changes).at > (seen[`${p.url}|changes`] ?? 0)) {
+        const v = last(changes);
+        out.push(item(`${p.url}|changes`, { section: 0, kind: "CHANGES", tone: "blocked", time: v.at, url: v.url,
+          title: `#${p.number} changes requested by ${names(changes)}`, body: v.body ? `${where} · “${v.body}”` : where }));
+      } else if (!changes.length && approved.length && last(approved).at > (seen[`${p.url}|approved`] ?? 0)) {
+        const v = last(approved);
+        out.push(item(`${p.url}|approved`, { section: 1, kind: "LGTM", tone: p.ci === "fail" ? "working" : "done", time: v.at, url: p.url,
+          title: `#${p.number} approved by ${names(approved)}`, body: `${p.draft ? "Still a draft" : CHECKS[p.ci] ?? p.ci} · ${where}` }));
+      }
+      const fresh = p.comments.filter((c) => c.at > (seen[`${p.url}|comment`] ?? 0));
+      if (fresh.length) {
+        const c = fresh[fresh.length - 1], count = fresh.reduce((n, x) => n + x.count, 0);
+        out.push(item(`${p.url}|comment`, { section: 1, kind: "COMMENT", tone: "accent", time: c.at, url: c.url,
+          title: `#${p.number} ${count} new comment${count > 1 ? "s" : ""} from ${names(fresh)}`, body: c.body ? `${where} · ${c.by}: “${c.body}”` : where }));
+      }
+      // Failed checks on a PR no pane has open: no folder to fix it in here, so just the logs.
+      if (p.ci === "fail" && !shownCi.has(p.url)) {
+        out.push({ key: `ci-${p.url}`, group: "github", section: 1, kind: "CI", tone: "blocked", open: () => openUrl(p.url),
+          title: `#${p.number} failed: ${p.failed.map((f) => f.name).slice(0, 2).join(", ")}`, body: where,
+          actions: [{ label: "Logs", run: () => openUrl(p.failed[0]?.url ?? p.url) }] });
+      }
+    }
+    for (const x of u.others ?? []) {
+      const key = `n-${x.thread}`;
+      if (x.at <= (seen[key] ?? 0)) continue;
+      const where = `${x.repo} · ${x.title}`;
+      out.push(item(key, x.reason === "mention"
+        ? { section: 2, kind: "@YOU", tone: "accent", time: x.at, url: x.url, title: `@mention on #${x.number}${x.by ? ` by ${x.by}` : ""}`,
+          body: x.body ? `${where} · “${x.body}”` : where }
+        : { section: 1, kind: "REPLY", tone: "accent", time: x.at, url: x.url, title: `#${x.number} new comment from ${x.by}`,
+          body: x.body ? `${where} · “${x.body}”` : where }, x.thread));
+    }
     return out;
   }
 
@@ -120,7 +181,7 @@ export default class Inbox extends View {
 
     const row = (i) => h_flex().id(i.key).w_full().px(14).py(9).gap(10).items_start().border_b(1).border_color(t.border)
       .hover((s) => s.bg(t.hover)).on_click(() => i.open()).opacity(i.ticked ? 0.6 : 1)
-      .child(div().w(50).flex_none().mt(1).py(2).rounded(4).bg(t.raised).text_color(t[i.tone] ?? t.muted).text_size(10).font_semibold().text_center().child(i.kind))
+      .child(div().w(56).flex_none().mt(1).py(2).rounded(4).bg(t.raised).text_color(t[i.tone] ?? t.muted).text_size(10).font_semibold().text_center().child(i.kind))
       .child(v_flex().flex_1().min_w(0).gap(3)
         .child(h_flex().gap(8).items_center()
           .child(div().flex_1().min_w(0).truncate().font_medium().child(i.title))

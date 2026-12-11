@@ -26,11 +26,27 @@ function issueOf(tabId, issues, allPanes) {
   return issues.find((i) => branches.some((b) => b === (i.branchName ?? "").toLowerCase() || b.includes(i.identifier.toLowerCase())))?.identifier ?? null;
 }
 
+// Unseen review updates, by the same rules as cc-inbox's reviewUpdateItems (keep the two in step).
+function reviewUpdateCount() {
+  const gh = shared("cc.github") ?? {}, u = gh.updates, seen = shared("cc.github.seen") ?? {};
+  if (!u) return 0;
+  const after = (l, key) => l.some((x) => x.at > (seen[key] ?? 0));
+  const ciShown = new Set((gh.prs ?? []).map((p) => p.url));
+  let n = 0;
+  for (const p of u.mine ?? []) {
+    const changes = p.verdicts.filter((v) => v.state === "CHANGES_REQUESTED"), approved = p.verdicts.filter((v) => v.state === "APPROVED");
+    if (changes.length ? after(changes, `${p.url}|changes`) : after(approved, `${p.url}|approved`)) n++;
+    if (after(p.comments, `${p.url}|comment`)) n++;
+    if (p.ci === "fail" && !ciShown.has(p.url)) n++;
+  }
+  return n + (u.others ?? []).filter((x) => x.at > (seen[`n-${x.thread}`] ?? 0)).length;
+}
+
 // Keep in step with cc-inbox's sections.
 const inboxCount = () =>
   agents().filter((a) => a.status === "blocked" || a.status === "done").length +
   (shared("cc.github")?.prs ?? []).filter((p) => p.ci === "fail").length +
-  (shared("cc.github")?.reviews ?? []).length +
+  (shared("cc.github")?.reviews ?? []).length + reviewUpdateCount() +
   (shared("cc.settings")?.slack?.enabled === false ? 0 : (shared("cc.slack")?.items ?? []).filter((s) => s.kind === "ask" && !s.ticked).length);
 
 function togglePanel(id) {

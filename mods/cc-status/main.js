@@ -45,6 +45,30 @@ connected: false when no Linear tools are available or they say I need to sign i
 If the Linear tools are there but keep failing, return an empty list and one short reason in error; otherwise error is "".`;
 
 const REVIEWS_EVERY = 5 * 60_000;
+
+// Your open PRs in one call: every review and recent comment (for approvals, change requests and new comments)
+// and the head commit's checks (for "approved and checks green", and CI on PRs no pane has open).
+const MINE_QUERY = `query {
+  viewer { login }
+  search(query: "is:pr is:open author:@me archived:false", type: ISSUE, first: 50) {
+    nodes { ... on PullRequest {
+      number title url isDraft
+      repository { nameWithOwner }
+      reviews(last: 30) { nodes { author { login __typename } state submittedAt url body comments(first: 1) { totalCount nodes { body } } } }
+      comments(last: 10) { nodes { author { login __typename } createdAt url body } }
+      commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 50) { nodes {
+        __typename
+        ... on CheckRun { name status conclusion detailsUrl }
+        ... on StatusContext { context state targetUrl } } } } } } }
+    } }
+  }
+}`;
+// Bots (Copilot's reviewer, CI and dependency bots) never count as a review or a new comment.
+const BOT_LOGIN = /\[bot\]$|^copilot|^github-actions|^dependabot|^renovate|^codecov|^sonarcloud|^vercel|^netlify/i;
+const isBot = (a) => !a || a.__typename === "Bot" || a.type === "Bot" || BOT_LOGIN.test(a.login ?? "");
+const COMMENTS_FOR = 14 * 86_400_000; // comments older than this never show, even before anything was seen
+const clip = (s) => (s ?? "").replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ").trim().slice(0, 200);
+const pullUrl = (api) => (api ?? "").replace("https://api.github.com/repos/", "https://github.com/").replace("/pulls/", "/pull/");
 const DEFAULT_BRANCHES = new Set(["main", "master", "develop", "trunk"]);
 const FAILED = new Set(["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "ERROR", "STARTUP_FAILURE"]);
 
@@ -471,6 +495,68 @@ export default class CcStatus extends View {
     return [...out.values()];
   }
 
+  // What people (not bots, not you) did on PRs: on yours, each reviewer's standing verdict and recent comments;
+  // on others', unread @mentions and replies from GitHub notifications. Team review requests and team mentions
+  // are left out. Inbox decides what's new against the times you marked seen.
+  async reviewUpdates() {
+    const r = await exec("gh", ["api", "graphql", "-f", `query=${MINE_QUERY}`], { timeout: 30_000 });
+    if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0] || "gh api graphql failed");
+    const data = JSON.parse(r.stdout).data;
+    const me = data.viewer.login;
+    const person = (a) => a && a.login !== me && !isBot(a);
+    const recent = Date.now() - COMMENTS_FOR;
+    const mine = [];
+    for (const p of data.search.nodes ?? []) {
+      if (!p?.url) continue;
+      // Each reviewer's last approval or change request; a later plain comment leaves it standing.
+      const verdict = new Map();
+      for (const v of p.reviews.nodes) if (person(v.author) && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(v.state)) verdict.set(v.author.login, v);
+      const verdicts = [...verdict.values()].filter((v) => v.state !== "DISMISSED")
+        .map((v) => ({ by: v.author.login, state: v.state, at: Date.parse(v.submittedAt), url: v.url, body: clip(v.body) }));
+      // A COMMENTED review is a review comment, an inline comment, or a reply in a thread.
+      const comments = [
+        ...p.reviews.nodes.filter((v) => v.state === "COMMENTED" && person(v.author))
+          .map((v) => ({ by: v.author.login, at: Date.parse(v.submittedAt), url: v.url, body: clip(v.body) || clip(v.comments.nodes[0]?.body), count: Math.max(1, v.comments.totalCount) })),
+        ...p.comments.nodes.filter((c) => person(c.author))
+          .map((c) => ({ by: c.author.login, at: Date.parse(c.createdAt), url: c.url, body: clip(c.body), count: 1 })),
+      ].filter((c) => c.at >= recent).sort((a, b) => a.at - b.at).slice(-10);
+      const checks = ciState(p.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes);
+      mine.push({ number: p.number, title: p.title, url: p.url, repo: p.repository.nameWithOwner, draft: p.isDraft, ...checks, verdicts, comments });
+    }
+
+    // participating=true: only threads you're in or @mentioned on, never ones you just watch. Unread only.
+    const n = await exec("gh", ["api", "notifications?participating=true&per_page=50"], { timeout: 20_000 });
+    if (n.code !== 0) throw new Error(n.stderr.trim().split("\n")[0] || "gh api notifications failed");
+    const yours = new Set(mine.map((p) => p.url));
+    this.commentCache ??= new Map();
+    const seenKeys = new Set();
+    const others = [];
+    for (const x of JSON.parse(n.stdout)) {
+      if (!["mention", "comment"].includes(x.reason) || x.subject?.type !== "PullRequest") continue;
+      const url = pullUrl(x.subject.url);
+      if (yours.has(url)) continue; // your own PRs come from the query above
+      // Who wrote the latest comment: one call per comment, cached across polls.
+      const latest = x.subject.latest_comment_url;
+      let c = null;
+      if (latest) {
+        seenKeys.add(latest);
+        if (!this.commentCache.has(latest)) {
+          const g = await exec("gh", ["api", latest], { timeout: 20_000 }).catch(() => null);
+          this.commentCache.set(latest, g?.code === 0 ? JSON.parse(g.stdout) : null);
+        }
+        c = this.commentCache.get(latest);
+      }
+      // A reply only counts when someone else wrote it; a mention stands even if more was said after it.
+      if (x.reason === "comment" && (!c || c.user?.login === me || isBot(c.user))) continue;
+      const mentionsMe = c?.body?.includes(`@${me}`);
+      others.push({ thread: x.id, reason: x.reason, url: (x.reason === "comment" || mentionsMe) && c?.html_url ? c.html_url : url,
+        repo: x.repository.full_name, number: Number(url.split("/").pop()), title: x.subject.title, at: Date.parse(x.updated_at),
+        by: x.reason === "comment" || mentionsMe ? c?.user?.login ?? "" : "", body: x.reason === "comment" || mentionsMe ? clip(c?.body) : "" });
+    }
+    for (const k of this.commentCache.keys()) if (!seenKeys.has(k)) this.commentCache.delete(k);
+    return { me, mine, others };
+  }
+
   refresh(cx, forceReviews) {
     if (this.busy) return;
     this.busy = true;
@@ -487,17 +573,20 @@ export default class CcStatus extends View {
           prs.push({ ...t, number: pr.number, title: pr.title, url: pr.url, draft: pr.isDraft, review: pr.reviewDecision, ...ciState(pr.statusCheckRollup) });
         }
         let reviews = prev.reviews ?? [];
+        let updates = prev.updates ?? null, updatesError = null;
         if (forceReviews || Date.now() - this.reviewsAt >= REVIEWS_EVERY) {
           // Direct requests by default: team requests (review-requested) can flood the list.
           const scope = this.settings.github.reviews === "all" ? "--review-requested=@me" : "user-review-requested:@me";
           const r = await exec("gh", ["search", "prs", scope, "--state=open", "--json", "number,title,url,repository,author", "--limit", "20"], { timeout: 20_000 });
           if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0] || "gh search failed");
           reviews = JSON.parse(r.stdout).map((x) => ({ number: x.number, title: x.title, url: x.url, repo: x.repository?.nameWithOwner ?? "", author: x.author?.login ?? "" }));
+          // A failure here keeps the last updates and shows in the status bar, but doesn't hold back review requests.
+          try { updates = await this.reviewUpdates(); } catch (e) { updatesError = `review updates: ${String(e?.message ?? e)}`; }
           this.reviewsAt = Date.now();
         }
-        const next = { prs, reviews };
-        if (!same(next, { prs: prev.prs, reviews: prev.reviews })) setShared("cc.github", next);
-        this.error = null;
+        const next = { prs, reviews, updates };
+        if (!same(next, { prs: prev.prs, reviews: prev.reviews, updates: prev.updates })) setShared("cc.github", next);
+        this.error = updatesError ? updatesError.slice(0, 120) : null;
       } catch (e) {
         this.error = String(e?.message ?? e).slice(0, 120);
       } finally {
