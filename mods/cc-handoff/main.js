@@ -1,15 +1,17 @@
 // Hand a Slack ask to an agent: a new one in the shown space, or one already there that's free.
-// Optionally have it search Slack for an earlier answer first. props: { ask: { from, channel, text, permalink }, overlay }
+// Optionally have it search Slack for an earlier answer and check the codebase. props: { ask: { from, channel, text, permalink }, overlay }
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { agents, spaces, panes, focused, props, theme, run, hc, knownAgents, closeOverlay } from "herdr";
 
-function message(ask, searchSlack) {
-  const research = searchSlack
-    ? "Read the thread, then search Slack across all channels for an earlier answer before anything else. Then check Linear and this codebase where it helps."
-    : "Read the thread, then answer from this codebase and Linear. Don't search the rest of Slack.";
-  return `${ask.from} asked me on Slack (${ask.channel}): "${ask.text}"\n${ask.permalink}\n\n${research}\nDraft a reply I can paste, with links to what you relied on. Don't post, react or send anything in Slack.`;
+function message(ask, searchSlack, useCode) {
+  const steps = ["Read the thread first."];
+  steps.push(searchSlack
+    ? "Then search Slack across all channels for an earlier answer before anything else."
+    : "Don't search the rest of Slack.");
+  steps.push(useCode ? "Check this codebase where it helps." : "Don't dig into the codebase.");
+  return `${ask.from} asked me on Slack (${ask.channel}): "${ask.text}"\n${ask.permalink}\n\n${steps.join(" ")}\nDraft a reply I can paste, with links to what you relied on. Don't post, react or send anything in Slack.`;
 }
 
 export default class Handoff extends View {
@@ -17,12 +19,13 @@ export default class Handoff extends View {
     const ask = props()?.ask;
     if (!ask) return;
     this.searchSlack = localStorage.getItem("searchSlack") !== "0";
+    this.useCode = localStorage.getItem("useCode") !== "0";
     const f = focused();
     const here = agents().filter((a) => a.space === f?.space);
     const mine = here.find((a) => a.address === f?.terminal && (a.status === "idle" || a.status === "done"));
     this.target = mine?.address ?? "new";
     this.claude = ["claude"];
-    this.text = TextareaState.new({ value: message(ask, this.searchSlack), rows: 7 });
+    this.text = TextareaState.new({ value: message(ask, this.searchSlack, this.useCode), rows: 7 });
     this.edited = false;
     this.text.on("change", () => { this.edited = true; });
     this.error = null;
@@ -33,11 +36,11 @@ export default class Handoff extends View {
     });
   }
 
-  toggleSearch() {
-    this.searchSlack = !this.searchSlack;
-    localStorage.setItem("searchSlack", this.searchSlack ? "1" : "0");
+  toggle(key) {
+    this[key] = !this[key];
+    localStorage.setItem(key, this[key] ? "1" : "0");
     // Keep the person's own wording; only rewrite a message they haven't touched.
-    if (!this.edited) this.text.set_value(message(props().ask, this.searchSlack));
+    if (!this.edited) this.text.set_value(message(props().ask, this.searchSlack, this.useCode));
   }
 
   go(cx) {
@@ -54,10 +57,19 @@ export default class Handoff extends View {
     }
     const address = this.target;
     cx.spawn(async (cx) => {
-      // --if idle: never type into an agent that's working or showing a prompt.
-      const r = await hc(["send", "--if", "idle", address, text]).catch((e) => ({ code: 1, stderr: String(e) }));
+      // Only idle or done agents are offered. `--if` takes one exact status, so guard idle with it and
+      // check done here; hc send itself still refuses a blocked agent (one showing a prompt).
+      const agent = agents().find((a) => a.address === address);
+      if (agent?.status !== "idle" && agent?.status !== "done") { this.error = `${agent?.tab_name ?? address} isn't free any more`; cx.notify(); return; }
+      const args = agent.status === "idle" ? ["send", "--if", "idle", address, text] : ["send", address, text];
+      const r = await hc(args).catch((e) => ({ code: 1, stderr: String(e) }));
       if (r.code === 0) { run("agent.focus", { terminal: address }); closeOverlay(props().overlay); }
-      else { this.error = (r.stderr || r.stdout || "Couldn't send it").trim().split("\n")[0]; cx.notify(); }
+      else {
+        const out = (r.stderr || r.stdout || "").trim();
+        let msg = out.split("\n")[0] || "Couldn't send it";
+        try { msg = JSON.parse(out).error?.message ?? msg; } catch {}
+        this.error = msg; cx.notify();
+      }
     });
   }
 
@@ -82,6 +94,10 @@ export default class Handoff extends View {
       .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
       .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
       .hover((s) => s.opacity(0.88)).on_click((_e, cx) => action(cx)).child(text);
+    const check = (key, text) => h_flex().id(key).gap(8).items_center().cursor_pointer().on_click((_e, cx) => { this.toggle(key); cx.notify(); })
+      .child(div().size(14).rounded(3).border_1().border_color(this[key] ? t.accent : t.input).bg(this[key] ? t.accent : t.background)
+        .text_size(10).text_color(t.accent_foreground).text_center().child(this[key] ? "✓" : ""))
+      .child(div().text_size(12.5).child(text));
     const label = (text) => div().pt(14).pb(6).text_size(11).font_medium().text_color(t.dim).child(text);
     const status = { idle: "free", done: "finished, free", working: "working: can't take it now", blocked: "waiting on you: can't take it now" };
 
@@ -97,10 +113,8 @@ export default class Handoff extends View {
         .child(option("new", `New agent in ${space?.name ?? "this space"}`, "Claude in plan mode, in a new tab", true))
         .children(here.map((a) => option(a.address, `${a.tab_name} · ${a.program?.name ?? "agent"}`,
           `${a.address === f?.terminal ? "focused · " : ""}${status[a.status] ?? a.status}`, free(a)))))
-      .child(h_flex().id("search").pt(14).gap(8).items_center().cursor_pointer().on_click((_e, cx) => { this.toggleSearch(); cx.notify(); })
-        .child(div().size(14).rounded(3).border_1().border_color(this.searchSlack ? t.accent : t.input).bg(this.searchSlack ? t.accent : t.background)
-          .text_size(10).text_color(t.accent_foreground).text_center().child(this.searchSlack ? "✓" : ""))
-        .child(div().text_size(12.5).child("Search Slack for an earlier answer first")))
+      .child(check("searchSlack", "Search Slack for an earlier answer first").pt(14))
+      .child(check("useCode", "Check this codebase").pt(8))
       .child(label("MESSAGE"))
       .child(Textarea.new(this.text).h(130).px(10).py(8).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5))
       .when(Boolean(this.error), (el) => el.child(div().pt(8).text_size(12).text_color(t.blocked).child(this.error)))

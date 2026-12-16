@@ -40,7 +40,7 @@ them; a summary of each task; a Board of all work; a standup draft; and Claude C
   Board Needs you; `working` → Board In progress with time in state; `idle` → off the Board unless its branch
   has an issue or an open PR.
 - Clicking an Inbox row opens the agent, thread or PR. Slack asks: **Hand to agent** (a dialog: a new Claude in
-  plan mode or a free agent in this space, optionally search Slack first, editable message; it never posts),
+  plan mode or a free agent in this space, optionally search Slack first and check the codebase, editable message; it never posts),
   **Done** (counts toward the standup), **Skip** (doesn't); FYIs: **Seen**; closed ones: **Undo**.
 - Board: clicking a card selects its tab and opens Tasks beside the Board; **Open** goes to the terminal; clicking
   any tab returns to Terminals. Cards for one issue or PR on several tabs merge (the agent's tab wins).

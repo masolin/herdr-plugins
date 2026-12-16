@@ -74,8 +74,8 @@ Slack: a headless sweep of your DMs and @-mentions since the last sweep, on the 
 in the Inbox. Read-only Slack tools only; it never posts. It also marks earlier
 asks resolved once you've replied. Done means handled; Skip means set aside; FYIs get Seen. State is
 `~/.config/herdr-app/data/cc-slack/state.json`; Done, Skip, Seen, Undo and Clear in
-the Inbox go through cc-status, which owns that file. Urgent or dated new asks become toasts. Hand to agent opens
-Claude in plan mode in the shown space to research the answer across Slack, Linear and the code, and draft a reply.
+the Inbox go through cc-status, which owns that file. Urgent or dated new asks become toasts. Hand to agent gives
+the ask to a new Claude in plan mode or a free agent in the shown space, optionally searching Slack and the code, to draft a reply.
 
 Standup: the Inbox footer holds a draft answer to "What did you accomplish?" for the previous working day (Friday on
 Monday), or for today from 18:00. Your commits in every repo under the Start dialog's folders, your PRs (`gh`), the
